@@ -1,16 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use super::folders::{find_missing_here_item, library_node_for, move_folder_item, reveal_item, synchronize_item};
 use super::rows::{
-    MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
-    tree_inside, tree_open,
+    MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at, set_tree_open_with,
+    side_list, tree_inside, tree_open,
 };
-use super::{LibrarySource, LightcraftApp, SidebarSection, json};
+use super::{FocusedFolder, LibrarySource, LightcraftApp, SidebarSection, json};
 
 /// Local's folders as they stand this frame, and the folder being browsed among them.
 pub(super) struct LocalNow {
     pub(super) places: LocalPlaces,
     current: Option<String>,
+    visit: u64,
     /// The places removed from Local, as (name, path), in the order they were hidden.
     hidden: Vec<(String, String)>,
 }
@@ -23,22 +26,23 @@ pub(super) fn local_now(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<LocalN
     if !SidebarSection::Local.available() {
         return None;
     }
-    let home = home_folder();
-    let mut builtin = app.services.local_places.clone().unwrap_or_default();
-    if app.services.local_places.is_none() {
-        for (name, p) in default_places(&home) {
-            // (checked off the UI thread: a home folder can be on a network share)
-            if fs_cached(ui, "is-dir", &p, 5.0, |p| std::path::Path::new(p).is_dir()) == Some(true) {
-                builtin.push((crate::i18n::tr(name).to_string(), p));
-            }
-        }
-    }
+    let (builtin, _) = builtin_places(app, ui.ctx());
     let browsing = app.session.browse.clone().filter(|_| app.session.source == LibrarySource::Folder);
     let current = browsing.as_ref().map(|b| b.path.clone());
+    let visit = observe_browse(app, ui.ctx());
     // a hidden built-in place keeps its name (Home, not the user's folder name)
     let name_of = |path: &str| builtin.iter().find(|(_, p)| same_folder(p, path)).map_or_else(|| folder_label(path), |(n, _)| n.clone());
     let hidden = app.ui.hidden_locations.iter().map(|h| (name_of(h), h.clone())).collect();
     let unlisted = current.as_deref().and_then(|path| fs_cached(ui, "unlisted-ancestors", path, 2.0, unlisted_ancestors));
+    ui.data_mut(|d| {
+        let prev = d.get_temp::<CachedLocalPlaces>(local_places_cache_id());
+        let cached_unlisted = match (&current, &unlisted) {
+            (Some(_), Some(u)) => u.clone(),
+            (Some(_), None) => prev.map_or_else(Vec::new, |c| c.unlisted),
+            (None, _) => Vec::new(),
+        };
+        d.insert_temp(local_places_cache_id(), CachedLocalPlaces { unlisted: cached_unlisted });
+    });
     let mut places = local_places_with_unlisted(
         builtin,
         &app.ui.local_roots,
@@ -53,7 +57,7 @@ pub(super) fn local_now(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<LocalN
     if current.is_some() && unlisted.is_some() {
         app.ui.local_browse_root = places.browse_root.clone();
     }
-    Some(LocalNow { places, current, hidden })
+    Some(LocalNow { places, current, visit, hidden })
 }
 
 /// The user's home folder, the engine's own reading of it (so the menu and the rename/move guard
@@ -73,6 +77,24 @@ fn default_places(home: &str) -> Vec<(&'static str, String)> {
         // joined with the platform's separator, like the paths browsing gives back
         .map(|(name, sub)| (name, if sub.is_empty() { home.to_string() } else { std::path::Path::new(home).join(sub).to_string_lossy().to_string() }))
         .collect()
+}
+
+type PlaceList = Vec<(String, String)>;
+
+/// The confirmed built-ins and the defaults whose first directory check is still running.
+fn builtin_places(app: &LightcraftApp, ctx: &egui::Context) -> (PlaceList, PlaceList) {
+    if let Some(places) = &app.services.local_places {
+        return (places.clone(), Vec::new());
+    }
+    let (mut confirmed, mut pending) = (Vec::new(), Vec::new());
+    for (name, path) in default_places(&home_folder()) {
+        match fs_cached_ctx(ctx, "is-dir", &path, 5.0, |p| Path::new(p).is_dir()) {
+            Some(true) => confirmed.push((crate::i18n::tr(name).to_string(), path)),
+            Some(false) => {}
+            None => pending.push((crate::i18n::tr(name).to_string(), path)),
+        }
+    }
+    (confirmed, pending)
 }
 
 /// Whether `path` is one of Local's built-in places (the home folder, Pictures, Desktop,
@@ -105,8 +127,241 @@ struct Meta {
 const BROWSE: &str = "local:browse";
 const RESTORE: &str = "local:restoreHidden";
 
-fn open_key(place: &str, path: &str) -> egui::Id {
+/// Maximum descendant folders opened automatically by a recursive expand in Local so expanding
+/// a huge OS root like Home cannot spawn unbounded directory-listing threads (#3629).
+pub(super) const MAX_LOCAL_EXPAND_DIRS: usize = 256;
+/// Bound concurrent filesystem work even when several recursive expansions overlap.
+const MAX_LOCAL_FS_WORKERS: usize = 32;
+// Refreshes cannot take these slots, even if they are encountered first in the tree.
+const LOCAL_FIRST_LISTING_SLOTS: usize = 8;
+// A stalled branch must leave room for another origin. Key this by row, not
+// the expansion timestamp, so closing and reopening a branch shares its limit.
+const LOCAL_FIRST_LISTINGS_PER_ORIGIN: usize = LOCAL_FIRST_LISTING_SLOTS / 2;
+
+/// How many levels below its place a Local folder still gets a row.
+const MAX_ROW_DEPTH: usize = if MAX_DEPTH < 8 { MAX_DEPTH } else { 8 };
+
+#[derive(Clone)]
+struct LocalExpandAdmitted {
+    limit: usize,
+    /// One admission set per origin row. A new recursive instruction at a row replaces its
+    /// previous instruction everywhere it could be inherited, even in folded branches.
+    by_origin: HashMap<egui::Id, (u64, Arc<HashSet<egui::Id>>)>,
+}
+
+impl Default for LocalExpandAdmitted {
+    fn default() -> Self {
+        Self { limit: MAX_LOCAL_EXPAND_DIRS, by_origin: HashMap::new() }
+    }
+}
+
+impl LocalExpandAdmitted {
+    #[cfg(test)]
+    fn with_limit(limit: usize) -> Self {
+        Self { limit, by_origin: HashMap::new() }
+    }
+
+    fn admit(&mut self, said: Said, id: egui::Id) -> bool {
+        let (stamp, set) = self.by_origin.entry(said.origin()).or_default();
+        if *stamp != said.at() {
+            *stamp = said.at();
+            *set = Arc::default();
+        }
+        // A frame takes a snapshot for measuring; only copy the set when it changes.
+        set.contains(&id) || (set.len() < self.limit && Arc::make_mut(set).insert(id))
+    }
+}
+
+fn local_expand_admitted_id() -> egui::Id {
+    egui::Id::unique("local-expand-admitted")
+}
+
+#[derive(Clone)]
+struct CachedLocalPlaces {
+    unlisted: Vec<String>,
+}
+
+fn local_places_cache_id() -> egui::Id {
+    egui::Id::unique("local-places-cache")
+}
+
+pub(super) fn open_key(place: &str, path: &str) -> egui::Id {
     egui::Id::unique(("folder-open", place.to_string(), path.to_string()))
+}
+
+fn dot_ancestors(path: &str) -> Vec<String> {
+    std::path::Path::new(path)
+        .ancestors()
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
+}
+
+/// Recompute ownership for the current browse and saved places, using the same default checks
+/// as the sidebar. Pending defaults participate in target selection so a command won't open
+/// the occurrence inside Home while a more specific default place is still being checked.
+fn known_places(app: &LightcraftApp, ctx: &egui::Context) -> (PlaceList, Vec<String>) {
+    let cached = ctx.data(|d| d.get_temp::<CachedLocalPlaces>(local_places_cache_id()));
+    let browsing = app.session.browse.as_ref().filter(|_| app.session.source == LibrarySource::Folder).map(|b| b.path.as_str());
+    let (mut builtin, pending) = builtin_places(app, ctx);
+    // A differently spelled saved root may be replaced by the built-in row when this check
+    // completes. Wait for that check before writing disclosure state under either spelling.
+    let pending: PlaceList = pending.into_iter().filter(|(_, p)| !app.ui.local_roots.iter().any(|r| r == p)).collect();
+    let pending_paths = pending.iter().map(|(_, p)| p.clone()).collect();
+    builtin.extend(pending);
+    let mut unlisted: Vec<String> = match (browsing, cached.as_ref()) {
+        (Some(cur), Some(c)) => c.unlisted.iter().filter(|u| folder_within(cur, u)).cloned().collect(),
+        _ => Vec::new(),
+    };
+    if let Some(cur) = browsing {
+        for dot in dot_ancestors(cur) {
+            if !unlisted.iter().any(|u| same_folder(u, &dot)) {
+                unlisted.push(dot);
+            }
+        }
+    }
+    let places =
+        local_places_with_unlisted(builtin, &app.ui.local_roots, browsing, app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, &unlisted);
+    (places.places, pending_paths)
+}
+
+/// What [`row_for`] says of a folder whose listing has not landed yet.
+pub(super) const LISTING_PENDING: &str = "still being listed in Local";
+
+#[derive(Debug)]
+pub(super) enum RowLookupError {
+    Pending(String),
+    Refused(String),
+    Failure(String),
+}
+
+impl From<String> for RowLookupError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
+impl From<&str> for RowLookupError {
+    fn from(message: &str) -> Self {
+        Self::Refused(message.to_owned())
+    }
+}
+
+impl From<RowLookupError> for String {
+    fn from(error: RowLookupError) -> Self {
+        match error {
+            RowLookupError::Pending(message) | RowLookupError::Refused(message) | RowLookupError::Failure(message) => message,
+        }
+    }
+}
+
+fn pending_listing(path: &str) -> RowLookupError {
+    RowLookupError::Pending(format!("`{path}` is {LISTING_PENDING}; try again in a moment"))
+}
+
+/// The (place, path) a Local row for `path` is keyed by: the place as it is listed and the folder
+/// as its listing spells it, however the caller spelled either. `place` picks one occurrence of a
+/// folder that several places hold (e.g. Pictures at top level vs. inside Home); without it, the
+/// most specific place holding `path` is used.
+pub(super) fn row_for(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<(String, String), RowLookupError> {
+    if !SidebarSection::Local.available() {
+        return Err("Local folders are not available here".into());
+    }
+    let (places, pending) = known_places(app, ctx);
+    let places = places.into_iter().map(|(_, p)| p);
+    let place = match place {
+        Some(place) => {
+            if !folder_within(path, place) {
+                return Err(format!("path `{path}` is not within place `{place}`").into());
+            }
+            places.into_iter().find(|p| same_folder(p, place)).ok_or_else(|| format!("`{place}` is not a Local place"))?
+        }
+        None => places
+            .into_iter()
+            .filter(|p| folder_within(path, p))
+            .max_by_key(|p| folder_key(p).len())
+            .ok_or_else(|| format!("`{path}` is not in any Local place"))?,
+    };
+    if pending.iter().any(|p| same_folder(p, &place)) {
+        return Err(pending_listing(&place));
+    }
+    let names = folder_rest(path, &place).ok_or_else(|| format!("path `{path}` is not within place `{place}`"))?;
+    let unlisted = || format!("`{path}` is not a folder listed in Local");
+    if names.len() > MAX_ROW_DEPTH {
+        return Err(unlisted().into());
+    }
+    let mut row = place.clone();
+    for name in names {
+        // only what the sidebar's own listing holds has a row (not a file, a hidden folder or a
+        // missing one), keyed as that listing spells it
+        let joined = std::path::Path::new(&row).join(name).to_string_lossy().into_owned();
+        // (the listings the sidebar holds, never the disk: this runs on the UI thread, where a sleeping
+        // NAS or a dropped share would freeze the window. A listing not held yet is started on a
+        // worker, and the command asks to be tried again)
+        let listed =
+            fs_cached_ctx(ctx, "subfolders", &row, 2.0, list_subfolders).ok_or_else(|| pending_listing(&row))?.map_err(RowLookupError::Failure)?;
+        row = listed.iter().find(|(_, p)| same_folder(p, &joined)).ok_or_else(unlisted)?.1.clone();
+    }
+    Ok((place, row))
+}
+
+/// Wait for the target's own listing, including when the row itself is a saved root.
+pub(super) fn require_listing(ctx: &egui::Context, path: &str) -> Result<(), RowLookupError> {
+    fs_cached_ctx(ctx, "subfolders", path, 2.0, list_subfolders).ok_or_else(|| pending_listing(path))?.map_err(RowLookupError::Failure)?;
+    Ok(())
+}
+
+pub(crate) fn observe_browse(app: &LightcraftApp, ctx: &egui::Context) -> u64 {
+    let current = app.session.browse.as_ref().filter(|_| app.session.source == LibrarySource::Folder);
+    browse_visit(ctx, current.map(|browse| browse.path.as_str()))
+}
+
+/// The same path on a later browse visit must be revealed again, even if the same
+/// row never recorded a reveal for the intervening selection.
+fn browse_visit(ctx: &egui::Context, current: Option<&str>) -> u64 {
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<(Option<String>, u64)>(egui::Id::unique("local-browse-visit"));
+        if state.0.as_deref() != current {
+            *state = (current.map(str::to_owned), state.1.wrapping_add(1));
+        }
+        state.1
+    })
+}
+
+pub(super) fn focused_target(ctx: &egui::Context, place: String, path: String) -> FocusedFolder {
+    if folder_rest(&path, &place).is_some_and(|names| names.len() >= MAX_ROW_DEPTH) {
+        return FocusedFolder::Leaf;
+    }
+    match fs_cached_ctx(ctx, "subfolders", &path, 2.0, list_subfolders) {
+        Some(Ok(children)) if children.is_empty() => FocusedFolder::Leaf,
+        Some(Ok(_)) => FocusedFolder::Local { place, path },
+        Some(Err(error)) => FocusedFolder::Failure(error),
+        None => FocusedFolder::Pending(format!("`{path}` is {LISTING_PENDING}; try again in a moment")),
+    }
+}
+
+fn revealed_key(place: &str, path: &str) -> egui::Id {
+    egui::Id::unique(("folder-revealed", folder_key(place), folder_key(path)))
+}
+
+pub(super) fn set_branch_open(app: &LightcraftApp, ctx: &egui::Context, place: &str, path: &str, open: bool) {
+    set_tree_open_at(ctx, open_key(place, path), open, true);
+    if !open
+        && app.session.source == LibrarySource::Folder
+        && let Some(browse) = &app.session.browse
+        && let Some(names) = folder_rest(&browse.path, path)
+    {
+        // Treat the current browse reveal as handled on this branch. It must not undo a
+        // newer explicit collapse, including below this row when it is opened one level later.
+        let visit = browse_visit(ctx, Some(&browse.path));
+        let mut ancestor = Path::new(path).to_path_buf();
+        ctx.data_mut(|d| {
+            for name in names {
+                d.insert_temp(revealed_key(place, &ancestor.to_string_lossy()), visit);
+                ancestor.push(name);
+            }
+        });
+    }
 }
 
 /// A folder on disk with a disclosure triangle: click browses it, the triangle lists its
@@ -123,36 +378,62 @@ fn flatten(
     name: &str,
     path: &str,
     depth: usize,
-    current: Option<&str>,
+    now: &LocalNow,
     reveal: bool,
     transient: bool,
     rows: &mut Vec<SideRow>,
     meta: &mut HashMap<String, Meta>,
     above: Option<Said>,
+    admitted: &mut LocalExpandAdmitted,
 ) {
     let open_id = open_key(place, path);
+    let current = now.current.as_deref();
     let sel = current.is_some_and(|c| same_folder(c, path));
-    let on_the_way = !sel && current.is_some_and(|c| lightcraft_catalog::query::folder_within(c, path));
-    let mut open = tree_open(ui, open_id, false, above);
-    // what an Alt-click on this folder's triangle said of the folders inside it
-    let inside = tree_inside(ui, open_id, above);
+    let on_the_way = !sel && current.is_some_and(|c| folder_within(c, path));
+    let allowed_above = match above {
+        Some(said) if said.is_open() => {
+            if !tree_open(ui, open_id, false, above) || tree_open(ui, open_id, false, None) {
+                // A newer saying closed this row, or it is already explicitly open on its own:
+                // do not charge recursive-expand budget.
+                above
+            } else if admitted.admit(said, open_id) {
+                above
+            } else {
+                None
+            }
+        }
+        _ => above,
+    };
+    let mut open = tree_open(ui, open_id, false, allowed_above);
+    // what an Alt-click on this folder's triangle (or folder.expandAll/collapseAll) said of the folders inside it
+    let inside = tree_inside(ui, open_id, allowed_above);
     if reveal && on_the_way {
         // opened once per browsed folder: collapsing it again afterwards sticks
-        let revealed_id = egui::Id::unique(("folder-revealed", place.to_string(), path.to_string()));
-        let target = current.map(str::to_string);
-        if ui.data(|d| d.get_temp::<Option<String>>(revealed_id)) != Some(target.clone()) {
+        let revealed_id = revealed_key(place, path);
+        if ui.data(|d| d.get_temp::<u64>(revealed_id)) != Some(now.visit) {
             open = true;
             set_tree_open(ui, open_id, true);
-            ui.data_mut(|d| d.insert_temp(revealed_id, target));
+            ui.data_mut(|d| d.insert_temp(revealed_id, now.visit));
         }
     }
     let key = format!("local:{place}\u{1f}{path}");
     let id = format!("local:{path}");
     rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
     meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
-    if open && depth < MAX_DEPTH.min(8) {
-        for (n, p) in subfolders(ui, path).iter() {
-            flatten(ui, place, n, p, depth + 1, current, reveal, false, rows, meta, inside);
+    if open && depth < MAX_ROW_DEPTH {
+        // An inherited open is the only extra read recursive expansion introduces.
+        // A manually opened or browsed ancestor keeps the normal filesystem lane.
+        let recursive = allowed_above.filter(|_| !tree_open(ui, open_id, false, None)).map(|said| ReadLane::Recursive(said.origin()));
+        match fs_cached_with_lane(ui.ctx(), "subfolders", path, 2.0, list_subfolders, recursive) {
+            Some(Ok(children)) => {
+                for (n, p) in children.iter() {
+                    flatten(ui, place, n, p, depth + 1, now, reveal, false, rows, meta, inside, admitted);
+                }
+            }
+            None if !super::rows::measuring(ui) => {
+                ui.data_mut(|d| d.insert_temp(local_listing_pending_id(), true));
+            }
+            _ => {}
         }
     }
 }
@@ -162,10 +443,14 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let (local, current) = (&now.places, now.current.as_deref());
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
+    let mut admitted = ui.data(|d| d.get_temp::<LocalExpandAdmitted>(local_expand_admitted_id())).unwrap_or_default();
     for (i, (name, path)) in local.places.iter().enumerate() {
         let transient = local.browse_root.as_deref() == Some(path.as_str());
         let reveal = local.owner == Some(i);
-        flatten(ui, path, name, path, 0, current, reveal, transient, &mut rows, &mut meta, None);
+        flatten(ui, path, name, path, 0, now, reveal, transient, &mut rows, &mut meta, None, &mut admitted);
+    }
+    if !super::rows::measuring(ui) {
+        ui.data_mut(|d| d.insert_temp(local_expand_admitted_id(), admitted));
     }
     let browse = app.services.pick_folder.is_some();
     if browse {
@@ -185,6 +470,17 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let selected = meta.iter().find(|(_, m)| current.is_some_and(|c| same_folder(c, &m.path))).map(|(key, _)| key.clone());
     let spec = SideSpec::new("local", crate::i18n::tr("Local"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref() {
+        // Start the first listing as soon as focus lands; a shortcut can then distinguish
+        // a leaf from a branch without needing to open the row first.
+        let target = meta.get(key).map_or(FocusedFolder::SectionLeaf(SidebarSection::Local), |m| {
+            if m.depth < MAX_ROW_DEPTH {
+                let _ = fs_cached_with_lane(ui.ctx(), "subfolders", &m.path, f64::INFINITY, list_subfolders, Some(ReadLane::FocusPrefetch));
+            }
+            FocusedFolder::Local { place: m.place.clone(), path: m.path.clone() }
+        });
+        super::set_focused_folder(ui.ctx(), target);
+    }
     let request = apply_row_events(app, ui, &out, &meta, &now.hidden);
     host_menu(ui, "local", crate::i18n::tr("Local"), out.response.as_ref(), request, |ui, key| {
         if key == RESTORE {
@@ -310,10 +606,51 @@ fn hidden_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, hidden: &[(String, St
     }
 }
 
-/// Whether two paths name the same folder, however they are spelled (separators, trailing
-/// slash, `.`/`..`, drive-letter case; see `lightcraft_catalog::query::folder_key`).
+/// Local uses native path identity. The catalog's cross-platform normalization would
+/// reinterpret a literal backslash as a separator on Unix.
 pub(crate) fn same_folder(a: &str, b: &str) -> bool {
-    a == b || lightcraft_catalog::query::folder_key(a) == lightcraft_catalog::query::folder_key(b)
+    a == b || folder_key(a) == folder_key(b)
+}
+
+#[cfg(windows)]
+use lightcraft_catalog::query::{folder_key, folder_rest, folder_within};
+
+#[cfg(not(windows))]
+fn folder_key(path: &str) -> String {
+    use std::path::Component;
+    // Keep the older aliases that have no native Unix root. A real Unix path
+    // starts with '/', so backslashes inside it are always literal.
+    if path.starts_with('\\') || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return lightcraft_catalog::query::folder_key(path);
+    }
+    let path = Path::new(path);
+    let mut normal = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if normal.file_name().is_some_and(|n| n != "..") => {
+                normal.pop();
+            }
+            Component::ParentDir if path.has_root() => {}
+            other => normal.push(other),
+        }
+    }
+    normal.to_string_lossy().into_owned()
+}
+
+#[cfg(not(windows))]
+fn folder_rest(path: &str, root: &str) -> Option<Vec<String>> {
+    let root = folder_key(root);
+    if root.is_empty() {
+        return None;
+    }
+    Some(Path::new(&folder_key(path)).strip_prefix(root).ok()?.iter().map(|part| part.to_string_lossy().into_owned()).collect())
+}
+
+#[cfg(not(windows))]
+fn folder_within(path: &str, root: &str) -> bool {
+    let root = folder_key(root);
+    !root.is_empty() && Path::new(&folder_key(path)).starts_with(root)
 }
 
 /// Local's top-level folders and how the folder being browsed sits among them.
@@ -359,7 +696,6 @@ fn local_places_with_unlisted(
     hidden: &[String],
     unlisted: &[String],
 ) -> LocalPlaces {
-    use lightcraft_catalog::query::{folder_key, folder_within};
     let is_hidden = |p: &str| hidden.iter().any(|h| same_folder(h, p));
     let listed_below = |current: &str, root: &str| {
         folder_within(current, root) && !unlisted.iter().any(|h| !same_folder(h, root) && folder_within(current, h) && folder_within(h, root))
@@ -400,32 +736,37 @@ fn unlisted_ancestors(path: &str) -> Vec<String> {
     std::path::Path::new(path).ancestors().filter(|p| lightcraft_engine::walk::is_hidden_path(p)).map(|p| p.to_string_lossy().to_string()).collect()
 }
 
-/// The subfolders of `path` (not hidden ones), sorted; listed on a worker thread at most every
-/// 2 s per folder (empty until the first listing).
-pub(super) fn subfolders(ui: &egui::Ui, path: &str) -> std::sync::Arc<Vec<(String, String)>> {
-    fs_cached(ui, "subfolders", path, 2.0, list_subfolders).unwrap_or_default()
-}
-
-fn list_subfolders(path: &str) -> std::sync::Arc<Vec<(String, String)>> {
+fn list_subfolders(path: &str) -> Result<std::sync::Arc<Vec<(String, String)>>, String> {
     let mut v: Vec<(String, String)> = std::fs::read_dir(path)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !lightcraft_engine::walk::is_hidden_entry(e))
-                .map(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    (name, e.path().to_string_lossy().to_string())
-                })
-                .collect()
+        .map_err(|e| format!("cannot list subfolders of `{path}`: {e}"))?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !lightcraft_engine::walk::is_hidden_entry(e))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            (name, e.path().to_string_lossy().to_string())
         })
-        .unwrap_or_default();
+        .collect();
     v.sort_by_key(|(n, _)| n.to_lowercase());
-    v.into()
+    Ok(v.into())
 }
 
-/// How many file-system answers for `ctx` are being worked out right now: [`fs_cached`]'s and the
-/// Missing Photos count's. Rows appear (and the sidebar below them moves) when they land, so the
-/// headless driver counts them as pending work and waits for them before acting on widget
-/// positions.
+fn local_listing_pending_id() -> egui::Id {
+    egui::Id::unique("local-visible-listing-pending")
+}
+
+pub(crate) fn reset_local_listing_pending(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<bool>(local_listing_pending_id()));
+}
+
+/// A visible open Local row still needs its first listing, even if its read has
+/// not started. Hidden or closed rows and background refreshes do not hold up settling.
+pub(crate) fn local_listing_pending(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(local_listing_pending_id())).unwrap_or_default()
+}
+
+/// Filesystem checks that headless waits for regardless of the visible Local tree:
+/// direct checks and the Missing Photos count. Inherited recursive work uses separate slots;
+/// only its first listings for currently visible rows affect settling.
 pub(crate) fn fs_cached_running(ctx: &egui::Context) -> usize {
     fs_running_counter(ctx).load(std::sync::atomic::Ordering::Acquire)
 }
@@ -440,6 +781,53 @@ pub(super) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::syn
 /// thread at most every `every` seconds: a folder on a sleeping NAS, a dropped share or a
 /// spinning-up drive never blocks a frame. `None` until the first answer arrives.
 pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static str, path: &str, every: f64, f: fn(&str) -> T) -> Option<T> {
+    fs_cached_ctx(ui.ctx(), kind, path, every, f)
+}
+
+/// [`fs_cached`] without a `Ui`: the same answers, kept and refreshed the same way, for code that
+/// runs between frames (a command) and must not read the disk itself.
+fn fs_cached_ctx<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static str, path: &str, every: f64, f: fn(&str) -> T) -> Option<T> {
+    fs_cached_with_lane(ctx, kind, path, every, f, None)
+}
+
+#[derive(Clone, Copy)]
+enum RecursiveLane {
+    FirstListing,
+    Refresh,
+    FocusPrefetch,
+}
+
+impl RecursiveLane {
+    fn slot(self, ctx: &egui::Context) -> (Arc<std::sync::atomic::AtomicUsize>, usize) {
+        let (id, limit) = match self {
+            Self::FirstListing => ("local-recursive-first-listings", LOCAL_FIRST_LISTING_SLOTS),
+            Self::Refresh => ("local-recursive-refreshes", MAX_LOCAL_FS_WORKERS - LOCAL_FIRST_LISTING_SLOTS),
+            Self::FocusPrefetch => ("local-focus-prefetches", 4),
+        };
+        (ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique(id)).clone()), limit)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadLane {
+    Recursive(egui::Id),
+    FocusPrefetch,
+}
+
+fn first_listing_origin(ctx: &egui::Context, origin: egui::Id) -> Arc<std::sync::atomic::AtomicUsize> {
+    let id = origin.with("local-first-listing-workers");
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(id).clone())
+}
+
+fn fs_cached_with_lane<T: Clone + Send + 'static>(
+    ctx: &egui::Context,
+    kind: &'static str,
+    path: &str,
+    every: f64,
+    f: fn(&str) -> T,
+    work: Option<ReadLane>,
+) -> Option<T> {
+    use std::sync::atomic::Ordering;
     struct Entry<T> {
         value: Option<T>,
         at: Option<f64>,
@@ -447,45 +835,75 @@ pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static
     }
     type Cell<T> = std::sync::Arc<std::sync::Mutex<Entry<T>>>;
     let id = egui::Id::unique(("fs-cached", kind, path.to_string()));
-    let now = ui.input(|i| i.time);
-    let cell: Cell<T> = match ui.data(|d| d.get_temp::<Cell<T>>(id)) {
+    let now = ctx.input(|i| i.time);
+    let cell: Cell<T> = match ctx.data(|d| d.get_temp::<Cell<T>>(id)) {
         Some(c) => c,
         None => {
             let c: Cell<T> = std::sync::Arc::new(std::sync::Mutex::new(Entry { value: None, at: None, running: false }));
-            ui.data_mut(|d| d.insert_temp(id, c.clone()));
+            ctx.data_mut(|d| d.insert_temp(id, c.clone()));
             c
         }
     };
     let lock = |c: &Cell<T>| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value.clone();
-    let start = {
+    let (running, origin_running) = {
         let mut e = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let due = !e.running && e.at.is_none_or(|at| now - at >= every || now < at);
-        if due {
-            e.running = true;
-            e.at = Some(now);
+        if e.running || e.at.is_some_and(|at| now >= at && now - at < every) {
+            return e.value.clone();
         }
-        due
+        let (running, origin_running) = if let Some(work) = work {
+            let lane = match work {
+                ReadLane::FocusPrefetch => RecursiveLane::FocusPrefetch,
+                ReadLane::Recursive(_) if e.value.is_none() => RecursiveLane::FirstListing,
+                ReadLane::Recursive(_) => RecursiveLane::Refresh,
+            };
+            let (running, limit) = lane.slot(ctx);
+            // Leave a deferred entry due; the next completing worker requests a repaint.
+            if running.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then(|| n + 1)).is_err() {
+                return e.value.clone();
+            }
+            let origin_running = if let ReadLane::Recursive(origin) = work
+                && e.value.is_none()
+            {
+                let count = first_listing_origin(ctx, origin);
+                if count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < LOCAL_FIRST_LISTINGS_PER_ORIGIN).then(|| n + 1)).is_err() {
+                    running.fetch_sub(1, Ordering::AcqRel);
+                    return e.value.clone();
+                }
+                Some(count)
+            } else {
+                None
+            };
+            (running, origin_running)
+        } else {
+            let running = fs_running_counter(ctx);
+            running.fetch_add(1, Ordering::AcqRel);
+            (running, None)
+        };
+        e.running = true;
+        e.at = Some(now);
+        (running, origin_running)
     };
-    if start {
-        use std::sync::atomic::Ordering;
-        let running = fs_running_counter(ui.ctx());
-        running.fetch_add(1, Ordering::AcqRel);
+    {
         // (settled when the work ends however it ends: a listing that panics must not stay running, nor keep
         // the count up, which `Headless::busy` waits on)
         struct Settle<T> {
             cell: Cell<T>,
             count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            origin_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
             repaint: egui::Context,
         }
         impl<T> Drop for Settle<T> {
             fn drop(&mut self) {
                 self.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).running = false;
                 // after the answer is stored: a frame that sees the count drop also sees the answer
+                if let Some(count) = &self.origin_count {
+                    count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 self.repaint.request_repaint();
             }
         }
-        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running.clone(), repaint: ui.ctx().clone() });
+        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running, origin_count: origin_running, repaint: ctx.clone() });
         let work = move || {
             let v = f(&path);
             settle.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value = Some(v);
@@ -505,6 +923,72 @@ mod tests {
     use super::local_places;
     use crate::widgets::elide_head;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn focused_prefetch_does_not_block_direct_work_and_pending_targets_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        fn slow_listing(_: &str) -> Result<std::sync::Arc<Vec<(String, String)>>, String> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !RELEASE.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            Ok(std::sync::Arc::new(Vec::new()))
+        }
+        RELEASE.store(false, Ordering::Release);
+        let ctx = egui::Context::default();
+        let path = "/focused-prefetch-test";
+        assert!(super::fs_cached_with_lane(&ctx, "subfolders", path, 2.0, slow_listing, Some(super::ReadLane::FocusPrefetch)).is_none());
+        assert_eq!(super::fs_cached_running(&ctx), 0, "prefetch is not a direct filesystem operation");
+        assert_eq!(super::RecursiveLane::FirstListing.slot(&ctx).0.load(Ordering::Acquire), 0, "prefetch reserves no recursive listing capacity");
+        assert!(matches!(super::require_listing(&ctx, path), Err(super::RowLookupError::Pending(_))));
+        RELEASE.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matches!(super::require_listing(&ctx, path), Err(super::RowLookupError::Pending(_))) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(super::require_listing(&ctx, path).is_ok(), "an explicitly targeted empty folder remains valid");
+        assert!(super::list_subfolders("/a-folder-that-does-not-exist-lightcraft-test").is_err());
+    }
+
+    #[test]
+    fn a_busy_filesystem_cache_retries_once_a_worker_slot_is_free() {
+        use std::sync::atomic::Ordering;
+        let ctx = egui::Context::default();
+        let (first, first_limit) = super::RecursiveLane::FirstListing.slot(&ctx);
+        let (refresh, refresh_limit) = super::RecursiveLane::Refresh.slot(&ctx);
+        refresh.store(refresh_limit, Ordering::Release);
+        let stalled = egui::Id::unique("stalled-origin");
+        let healthy = Some(super::ReadLane::Recursive(egui::Id::unique("healthy-origin")));
+        let stalled_count = super::first_listing_origin(&ctx, stalled);
+        stalled_count.store(super::LOCAL_FIRST_LISTINGS_PER_ORIGIN, Ordering::Release);
+        first.store(super::LOCAL_FIRST_LISTINGS_PER_ORIGIN, Ordering::Release);
+        assert_eq!(super::fs_cached_with_lane(&ctx, "worker-limit-test", "stalled", 60.0, |_| true, Some(super::ReadLane::Recursive(stalled))), None);
+        assert_eq!(first.load(Ordering::Acquire), super::LOCAL_FIRST_LISTINGS_PER_ORIGIN);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Even an exhausted refresh lane allows a first listing.
+        while super::fs_cached_with_lane(&ctx, "worker-limit-test", "first", 60.0, |_| true, healthy).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        while first.load(Ordering::Acquire) != super::LOCAL_FIRST_LISTINGS_PER_ORIGIN {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        first.store(first_limit, Ordering::Release);
+        assert_eq!(super::fs_cached_with_lane(&ctx, "worker-limit-test", "folder", 60.0, |_| true, healthy), None);
+        // Even if both recursive lanes are full, unrelated checks still start.
+        while super::fs_cached_ctx(&ctx, "worker-limit-test", "direct", 60.0, |_| true).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        first.store(first_limit - 1, Ordering::Release);
+        while super::fs_cached_with_lane(&ctx, "worker-limit-test", "folder", 60.0, |_| true, healthy).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the skipped read should be immediately eligible to retry");
+            std::thread::yield_now();
+        }
+    }
     #[test]
     fn the_standard_places_under_a_home_are_built_in_and_nothing_else_is() {
         let home = "/home/example";
@@ -540,7 +1024,8 @@ mod tests {
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
         let mut view = crate::headless::HeadlessView::new();
         let places = (0..500).map(|index| (format!("Folder {index}"), format!("/lightcraft-test/folder-{index:04}"))).collect();
-        let now = super::LocalNow { places: super::LocalPlaces { places, owner: None, browse_root: None }, current: None, hidden: Vec::new() };
+        let now =
+            super::LocalNow { places: super::LocalPlaces { places, owner: None, browse_root: None }, current: None, visit: 0, hidden: Vec::new() };
         for frame in 0..3 {
             let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 160.0), 1.0, frame as f64 / 60.0, vec![]);
             view.run(raw, |ui| {
@@ -593,7 +1078,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(std::process::Command::new("chflags").arg("hidden").arg(dir.join("Hidden")).status().unwrap().success());
         let expected = if cfg!(any(windows, target_os = "macos")) { vec!["Shown"] } else { vec!["Hidden", "Shown"] };
-        let listed = super::list_subfolders(&dir.to_string_lossy());
+        let listed = super::list_subfolders(&dir.to_string_lossy()).unwrap();
         assert_eq!(listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), expected);
         let unlisted = super::unlisted_ancestors(&dir.join(".dot/Photos").to_string_lossy());
         assert!(unlisted.contains(&dir.join(".dot").to_string_lossy().to_string()));
@@ -729,6 +1214,7 @@ mod tests {
         let now = super::LocalNow {
             places: super::LocalPlaces { places: vec![("Pictures".into(), path.into())], owner: None, browse_root: None },
             current: None,
+            visit: 0,
             hidden: Vec::new(),
         };
         let mut widgets = vec![];
@@ -747,5 +1233,92 @@ mod tests {
         let row = rect(&format!("source:local:{path}"));
         // the triangle is the row's first part, in the gutter before the icon and the name
         assert!(triangle.left() >= row.left() && triangle.center().x < local.left() + 24.0, "triangle {triangle:?} in {row:?} before {local:?}");
+    }
+
+    #[test]
+    fn expanding_other_local_trees_does_not_reset_a_live_expansion_budget() {
+        use super::super::rows::{set_tree_open_at, tree_inside_at};
+        let ctx = egui::Context::default();
+        let mut admitted = super::LocalExpandAdmitted::with_limit(1);
+        let root = egui::Id::unique("first-place");
+        let first = root.with("first-child");
+        set_tree_open_at(&ctx, root, true, true);
+        let stamp = tree_inside_at(&ctx, root, None).unwrap();
+        assert!(admitted.admit(stamp, first));
+
+        for n in 0..64 {
+            let place = egui::Id::unique(("other-place", n));
+            set_tree_open_at(&ctx, place, true, true);
+            assert!(admitted.admit(tree_inside_at(&ctx, place, None).unwrap(), place.with("child")));
+        }
+        assert!(!admitted.admit(stamp, root.with("new-child")), "the original budget is still exhausted");
+        assert!(admitted.admit(stamp, first), "a previously opened child stays open");
+    }
+
+    #[test]
+    fn recursive_expand_does_not_revoke_opened_siblings_when_listings_complete() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-expand-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("Root");
+        for rel in ["a", "b", "c/leaf"] {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        let root_s = root.to_string_lossy().to_string();
+        let services = crate::Services { png: None, local_places: Some(vec![("Root".into(), root_s.clone())]), ..Default::default() };
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), services);
+        let mut view = crate::headless::HeadlessView::new();
+        let now = super::LocalNow {
+            places: super::LocalPlaces { places: vec![("Root".into(), root_s.clone())], owner: None, browse_root: None },
+            current: None,
+            visit: 0,
+            hidden: Vec::new(),
+        };
+        view.ctx.data_mut(|d| d.insert_temp(super::local_expand_admitted_id(), super::LocalExpandAdmitted::with_limit(3)));
+        super::super::rows::set_tree_open_at(&view.ctx, super::open_key(&root_s, &root_s), true, true);
+
+        let mut time = 0.0;
+        let mut settle = |time: &mut f64| -> Vec<(String, egui::Rect)> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut prev: Option<Vec<String>> = None;
+            let ctx = view.ctx.clone();
+            let (first, _) = super::RecursiveLane::FirstListing.slot(&ctx);
+            let (refresh, _) = super::RecursiveLane::Refresh.slot(&ctx);
+            let pending = || {
+                super::fs_cached_running(&ctx) + first.load(std::sync::atomic::Ordering::Acquire) + refresh.load(std::sync::atomic::Ordering::Acquire)
+            };
+            loop {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for folder listing");
+                *time += 0.016;
+                let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 600.0), 1.0, *time, vec![]);
+                view.run(raw, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| super::local_rows(&mut app, ui, &now));
+                });
+                let widgets = crate::widgets::take_registry(&view.ctx);
+                if pending() == 0 {
+                    let ids: Vec<String> = widgets.iter().map(|(id, _)| id.clone()).collect();
+                    if prev.as_ref() == Some(&ids) {
+                        return widgets;
+                    }
+                    prev = Some(ids);
+                } else {
+                    prev = None;
+                    while pending() > 0 && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
+        };
+        let has = |w: &[(String, egui::Rect)], p: &std::path::Path| w.iter().any(|(id, _)| id == &format!("source:local:{}", p.to_string_lossy()));
+
+        let widgets = settle(&mut time);
+        assert!(has(&widgets, &root.join("c").join("leaf")), "c should expand and expose c/leaf");
+
+        std::fs::create_dir_all(root.join("a").join("grand")).unwrap();
+        time += 3.0;
+        let widgets = settle(&mut time);
+        assert!(has(&widgets, &root.join("a").join("grand")), "a's refreshed listing should show grand");
+        assert!(has(&widgets, &root.join("c").join("leaf")), "completing a's listing must not revoke sibling c's expansion");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

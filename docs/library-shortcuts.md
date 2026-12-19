@@ -87,6 +87,16 @@ full-screen preview (which covers the grid), while a text field or a dialog has 
 when you gave the same key to a command in Help → Keyboard Shortcuts, where they are listed under
 Fixed keys.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dc9854f2da3019574717caf12bc49376f2dbb2ade796b6d48cba6adf6f86acb5 -->
+
+In the Library sidebar (**Folders**, **Local**, **Albums**, **Keywords**, and **By Date**), `⌘→` (`Ctrl+Right` on Windows and Linux) expands the focused branch and all of its nested subfolders (`folder.expandAll`), and `⌘←` (`Ctrl+Left` on Windows and Linux) collapses the focused branch and all of its nested subfolders (`folder.collapseAll`). Unmodified `→` and `←` continue to expand or collapse one level at a time. Both commands are listed and rebindable in **Help → Keyboard Shortcuts** and yield to text fields, dialogs, popups, sliders, and full-screen mode.
+
+Local shows folders up to eight levels below each place. Within that depth, it opens up to 256 descendant folders automatically per expansion. If the expansion reaches the 256-folder cap, expand the remaining branches separately. Automation returns this cap as `descendantLimit`; listings load in the background.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 Grid actions apply to all selected photos and support Undo / Redo. In Compare and Survey, culling
 actions apply to the active photo; the rating, flag and colour label rows of a selected photo's
 right-click menu there (or its filmstrip thumbnail's) make that photo the active one and act on it
