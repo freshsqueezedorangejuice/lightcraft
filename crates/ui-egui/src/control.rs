@@ -151,6 +151,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
         "copied": app.copied,
+        "clipboardPhoto": app.clipboard_photo,
         "notices": app.notices.iter().map(|n| &n.text).collect::<Vec<_>>(),
         // the heading (English key) of the notice on screen, the first in the queue unless a quit prompt
         // or the previous library's low-disk notice keeps it off screen
@@ -528,6 +529,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();
+                    u.mask_create_open = app.ui.mask_create_open;
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -545,6 +547,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
                     u.keep_picked_aspect(&app.ui);
+                    u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;

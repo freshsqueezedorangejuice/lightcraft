@@ -26,6 +26,9 @@ impl LightcraftApp {
             // File → Add from Device lists cards scanned in the background: show hot-plugs
             let repaint = ctx.clone();
             lightcraft_engine::devices::on_change(move || repaint.request_repaint());
+            // Task starts, cancellations and completions wake the main window even if it is idle.
+            let repaint = ctx.clone();
+            self.session.activity.set_wake(move || repaint.request_repaint_of(egui::ViewportId::ROOT));
             // "is the original there?" (grid, Info panel, Missing Photos) answers from a cache a
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
@@ -89,7 +92,12 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
+        self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+        if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
+            self.ui.scope_region.selecting = false;
+        }
         self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -357,6 +365,9 @@ impl LightcraftApp {
             crate::find_similar::library_changed(self);
             // the aspect ratios picked per photo are of the other library's photos, which share ids with these
             self.ui.crop_aspect_picked.clear();
+            // The control queue may have already set an area on the new library.
+            self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+            self.renderer.scope_region = self.ui.scope_region;
             self.ui.second_follow = crate::state::SecondFollow::Normal;
         }
         self.shown_library = Some(generation);
