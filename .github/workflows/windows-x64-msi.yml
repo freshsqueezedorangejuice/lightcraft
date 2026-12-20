@@ -1,0 +1,78 @@
+name: Windows x64 MSI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-msi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Windows x64 MSI
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_RETRY: "10"
+      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+      CRAFT_FONTS_REQUIRED: "1"
+      LIGHTCRAFT_BUILD_CHANNEL: stable
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+
+      - name: Install WiX
+        uses: storytold/craft-common-actions/actions/install-wix@main
+
+      - name: Build and package MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:DIST = Join-Path $env:RUNNER_TEMP 'lightcraft-dist'
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          try {
+            & ./packaging/windows/package.ps1 -Arch x64
+            $msis = @(Get-ChildItem -LiteralPath $env:DIST -Filter 'lightcraft-*-windows-x64.msi' -File)
+            if ($msis.Count -ne 1) { throw "Expected one Windows x64 MSI in $env:DIST; found $($msis.Count)." }
+            "Built MSI: $($msis[0].Name)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          } finally {
+            $timer.Stop()
+            $elapsed = $timer.Elapsed
+            $duration = '{0}m {1}s' -f [math]::Floor($elapsed.TotalMinutes), $elapsed.Seconds
+            "Build and packaging duration: $duration" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload MSI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lightcraft-windows-x64-msi
+          path: ${{ runner.temp }}/lightcraft-dist/lightcraft-*-windows-x64.msi
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
