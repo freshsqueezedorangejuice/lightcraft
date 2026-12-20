@@ -25,7 +25,7 @@ fn appearance_has_app_logo(app: &LightcraftApp) -> bool {
         .into_iter()
         .flat_map(|(_, items)| items)
         .find_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Appearance" => Some(children),
+            MenuNode::Submenu { label, children, .. } if label == "Appearance" => Some(children),
             _ => None,
         })
         .is_some_and(|children| children.iter().any(|n| matches!(n, MenuNode::Item { id, .. } if id == "view.appLogo")))
