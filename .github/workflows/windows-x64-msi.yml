@@ -50,6 +50,30 @@ jobs:
       - name: Install WiX
         uses: storytold/craft-common-actions/actions/install-wix@main
 
+      - name: Apply minimal craft-window caption-icon patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed with exit code $LASTEXITCODE" }
+          $checkoutsRoot = Join-Path $env:USERPROFILE '.cargo\git\checkouts'
+          $checkout = Get-ChildItem -LiteralPath $checkoutsRoot -Directory -Filter 'craft-libs-*' |
+            ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory } |
+            Where-Object { $_.Name -eq 'ef61dfcc' } |
+            Select-Object -First 1
+          if ($null -eq $checkout) { throw "Could not find the baseline craft-libs checkout at ef61dfcc" }
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'build-support/pr9691-window-icon.patch'
+          Push-Location $checkout.FullName
+          try {
+            git apply --check $patch
+            if ($LASTEXITCODE -ne 0) { throw "Tandem caption-icon patch does not apply to the baseline craft-libs checkout" }
+            git apply $patch
+            if ($LASTEXITCODE -ne 0) { throw "Could not apply the tandem caption-icon patch" }
+          } finally {
+            Pop-Location
+          }
+          "Applied only the craft-window and craft-win32 changes from craft-libs#9691." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
       - name: Build and package MSI
         shell: pwsh
         run: |
