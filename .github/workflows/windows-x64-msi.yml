@@ -67,9 +67,9 @@ jobs:
           $patch = Join-Path $env:GITHUB_WORKSPACE 'build-support/pr9691-window-icon.patch'
           Push-Location $checkout
           try {
-            git apply --check $patch
+            git apply --check --ignore-space-change $patch
             if ($LASTEXITCODE -ne 0) { throw "Tandem caption-icon patch does not apply to the baseline craft-libs checkout" }
-            git apply $patch
+            git apply --ignore-space-change $patch
             if ($LASTEXITCODE -ne 0) { throw "Could not apply the tandem caption-icon patch" }
           } finally {
             Pop-Location
