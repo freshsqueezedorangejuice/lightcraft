@@ -56,14 +56,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo fetch --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed with exit code $LASTEXITCODE" }
-          $checkoutsRoot = Join-Path $env:USERPROFILE '.cargo\git\checkouts'
-          $checkout = Get-ChildItem -LiteralPath $checkoutsRoot -Directory -Filter 'craft-libs-*' |
-            ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory } |
-            Where-Object { $_.Name -eq 'ef61dfcc' } |
+          $metadataJson = cargo metadata --locked --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
+          $metadata = $metadataJson | ConvertFrom-Json
+          $windowPackage = $metadata.packages |
+            Where-Object { $_.name -eq 'craft-window' -and $_.source -like 'git+https://github.com/storytold/craft-libs*' } |
             Select-Object -First 1
-          if ($null -eq $checkout) { throw "Could not find the baseline craft-libs checkout at ef61dfcc" }
+          if ($null -eq $windowPackage) { throw "Could not locate craft-window in the baseline craft-libs dependency" }
+          $checkout = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $windowPackage.manifest_path))
           $patch = Join-Path $env:GITHUB_WORKSPACE 'build-support/pr9691-window-icon.patch'
-          Push-Location $checkout.FullName
+          Push-Location $checkout
           try {
             git apply --check $patch
             if ($LASTEXITCODE -ne 0) { throw "Tandem caption-icon patch does not apply to the baseline craft-libs checkout" }
