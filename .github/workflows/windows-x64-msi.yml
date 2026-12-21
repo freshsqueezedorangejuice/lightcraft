@@ -58,7 +58,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed with exit code $LASTEXITCODE" }
           $metadataJson = cargo metadata --locked --format-version 1
           if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
-          $metadata = $metadataJson | ConvertFrom-Json
+          $metadata = $metadataJson | ConvertFrom-Json -AsHashtable
           $windowPackage = $metadata.packages |
             Where-Object { $_.name -eq 'craft-window' -and $_.source -like 'git+https://github.com/storytold/craft-libs*' } |
             Select-Object -First 1
