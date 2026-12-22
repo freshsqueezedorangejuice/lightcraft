@@ -37,6 +37,8 @@ mod control_server;
 mod dialog_filter;
 mod editors;
 mod hdr_display;
+#[cfg(target_os = "macos")]
+mod keep_awake;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
@@ -362,7 +364,7 @@ fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time:
 }
 
 /// Import files passed on the command line once the library is open. Preserve an explicit Detail
-/// startup view; Grid and Last keep the existing Photo Grid launch behavior.
+/// startup view; Grid and Last open the remembered grid (#6404).
 fn start_launch_files(app: &mut LightcraftApp, files: Vec<String>) {
     if files.is_empty() {
         return;
@@ -371,7 +373,7 @@ fn start_launch_files(app: &mut LightcraftApp, files: Vec<String>) {
         log::warn!("import at launch: {e}");
     }
     if app.ui.settings.startup_view != lightcraft_ui_egui::state::StartupView::Detail {
-        app.ui.view = lightcraft_ui_egui::state::ViewMode::PhotoGrid;
+        app.ui.view = app.ui.grid();
     }
 }
 
@@ -612,6 +614,11 @@ fn main() -> eframe::Result {
     let restart_library = library_dir.clone();
     if let Ok(mut l) = RESTART_LIBRARY.lock() {
         *l = restart_library.clone();
+    }
+    // "Auto" follows the system's preferred languages, as the web build follows the browser's:
+    // installed before the settings load, since a library without saved settings starts in it.
+    if let Some(language) = lightcraft_ui_egui::i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
+        lightcraft_ui_egui::i18n::set_default_language(language);
     }
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
