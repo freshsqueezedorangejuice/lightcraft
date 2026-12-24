@@ -203,10 +203,10 @@ jobs:
               $name = $pkg.GetProperty('name').GetString()
               if ($name -in @('craft-window', 'craft-win32', 'craft')) {
                 $ver = $pkg.GetProperty('version').GetString()
-                $srcProp = $null
-                $src = if ($pkg.TryGetProperty('source', [ref]$srcProp) -and $srcProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                  $srcProp.GetString()
-                } else {
+                $src = try {
+                  $srcProp = $pkg.GetProperty('source')
+                  if ($srcProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $srcProp.GetString() } else { '' }
+                } catch {
                   ''
                 }
                 Write-Output "Resolved package $name ${ver}: $src"
