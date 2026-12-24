@@ -2,12 +2,28 @@ name: Windows x64 MSI
 
 on:
   workflow_dispatch:
+    inputs:
+      lightcraft_ref:
+        description: "Git ref (branch, tag, or SHA) of lightcraft to build"
+        required: false
+        default: "main"
+        type: string
+      craft_libs_repo:
+        description: "GitHub repository (owner/repo) providing craft-libs when overriding"
+        required: false
+        default: "storytold/craft-libs"
+        type: string
+      craft_libs_ref:
+        description: "Optional git ref (branch, tag, or SHA) of craft-libs to transiently patch against"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-x64-msi-${{ github.ref }}
+  group: windows-x64-msi-${{ inputs.lightcraft_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -29,6 +45,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.lightcraft_ref || github.ref }}
           persist-credentials: false
 
       - name: Check out craft-fonts
@@ -46,6 +63,153 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+
+      - name: Transiently patch craft-libs and verify Windows craft-window/craft-win32
+        if: ${{ inputs.craft_libs_ref != '' }}
+        shell: pwsh
+        env:
+          CRAFT_LIBS_REPO: ${{ inputs.craft_libs_repo || 'storytold/craft-libs' }}
+          CRAFT_LIBS_REF: ${{ inputs.craft_libs_ref }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $repo = $env:CRAFT_LIBS_REPO.Trim()
+          $ref = $env:CRAFT_LIBS_REF.Trim()
+          if ($repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+            throw "Invalid craft_libs_repo: '$repo'"
+          }
+          if ([string]::IsNullOrWhiteSpace($ref) -or $ref -match '\s') {
+            throw "Invalid craft_libs_ref: '$ref'"
+          }
+
+          $craftLibsUrl = "https://github.com/$repo"
+          $craftLibsDir = Join-Path $env:RUNNER_TEMP 'craft-libs-override'
+          if (Test-Path -LiteralPath $craftLibsDir) {
+            Remove-Item -Recurse -Force -LiteralPath $craftLibsDir
+          }
+          New-Item -ItemType Directory -Force -Path $craftLibsDir | Out-Null
+
+          git init $craftLibsDir
+          if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+          git -C $craftLibsDir fetch --depth 1 "$craftLibsUrl.git" $ref
+          if ($LASTEXITCODE -ne 0) { throw "git fetch $craftLibsUrl.git $ref failed" }
+          git -C $craftLibsDir checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout FETCH_HEAD failed" }
+
+          $craftLibsSha = (git -C $craftLibsDir rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $craftLibsSha -notmatch '^[0-9a-f]{40}$') {
+            throw "Failed to resolve 40-char commit SHA for ${repo}@${ref}: '$craftLibsSha'"
+          }
+          $lightcraftSha = (git rev-parse HEAD).Trim()
+          Write-Output "Resolved lightcraft HEAD: $lightcraftSha"
+          Write-Output "Resolved craft-libs override: ${repo}@${ref} -> $craftLibsSha"
+          "LightCraft commit: ``$lightcraftSha``" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "craft-libs override: ``${repo}@${ref}`` -> ``$craftLibsSha``" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+          # Verify Windows MSVC compilation, clippy, and Win32 integration tests on craft-win32 and craft-window.
+          rustup component add clippy | Out-Null
+          cargo clippy --manifest-path (Join-Path $craftLibsDir 'Cargo.toml') -p craft-win32 -p craft-window --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "craft-libs Windows clippy failed" }
+          cargo test --manifest-path (Join-Path $craftLibsDir 'Cargo.toml') -p craft-win32 -p craft-window
+          if ($LASTEXITCODE -ne 0) { throw "craft-libs Windows tests failed" }
+
+          # Skip craft-metadata only if this lightcraft ref does not yet populate the newer `credit` field.
+          $skipMetadata = $false
+          $metaConvertPath = Join-Path (Get-Location) 'crates\meta\src\convert.rs'
+          if (Test-Path -LiteralPath $metaConvertPath) {
+            $metaText = Get-Content -LiteralPath $metaConvertPath -Raw
+            if ($metaText -notmatch '\bcredit\s*:') {
+              $skipMetadata = $true
+            }
+          }
+
+          $crates = New-Object System.Collections.Generic.List[string]
+          Get-ChildItem -Path (Join-Path $craftLibsDir 'crates\*\Cargo.toml') -File | Sort-Object FullName | ForEach-Object {
+            $inPkg = $false
+            foreach ($line in Get-Content -LiteralPath $_.FullName) {
+              if ($line -match '^\s*\[') {
+                $inPkg = ($line.Trim() -eq '[package]')
+                continue
+              }
+              if ($inPkg -and $line -match '^\s*name\s*=\s*"([^"]+)"') {
+                $name = $Matches[1]
+                if ($skipMetadata -and $name -eq 'craft-metadata') {
+                  Write-Output "Skipping craft-metadata in transient patch (lightcraft crates/meta lacks credit field)"
+                } else {
+                  $crates.Add($name)
+                }
+                break
+              }
+            }
+          }
+          if ($crates.Count -eq 0) { throw "No crates discovered in $craftLibsDir/crates" }
+
+          # Align storytold/egui rev transiently when craft-libs moved ahead of this lightcraft ref.
+          $cargoTomlPath = Join-Path (Get-Location) 'Cargo.toml'
+          $cargoToml = Get-Content -LiteralPath $cargoTomlPath -Raw
+          $craftLibsToml = Get-Content -LiteralPath (Join-Path $craftLibsDir 'Cargo.toml') -Raw
+          if ($craftLibsToml -match 'https://github\.com/storytold/egui\.git",\s*rev\s*=\s*"([0-9a-f]{40})"') {
+            $targetEguiRev = $Matches[1]
+            if ($cargoToml -match 'https://github\.com/storytold/egui\.git",\s*rev\s*=\s*"([0-9a-f]{40})"' -and $Matches[1] -ne $targetEguiRev) {
+              Write-Output "Transiently aligning storytold/egui rev: $($Matches[1]) -> $targetEguiRev"
+              $cargoToml = [regex]::Replace(
+                $cargoToml,
+                '(https://github\.com/storytold/egui\.git",\s*rev\s*=\s*")[0-9a-f]{40}(")',
+                ('${1}' + $targetEguiRev + '${2}')
+              )
+            }
+          }
+
+          $patchLines = New-Object System.Collections.Generic.List[string]
+          $patchLines.Add('')
+          $patchLines.Add('# Transient CI override injected by windows-x64-msi.yml (never committed).')
+          $patchLines.Add('[patch."https://github.com/storytold/craft-libs"]')
+          foreach ($crate in $crates) {
+            $patchLines.Add("$crate = { git = `"$craftLibsUrl`", rev = `"$craftLibsSha`" }")
+          }
+          $cargoToml = $cargoToml.TrimEnd() + "`n" + ($patchLines -join "`n") + "`n"
+          Set-Content -LiteralPath $cargoTomlPath -Value $cargoToml -Encoding UTF8 -NoNewline
+
+          # Apply transient compatibility shims only if the checked-out lightcraft ref still uses older craft-libs APIs.
+          $themePath = Join-Path (Get-Location) 'crates\ui-egui\src\theme.rs'
+          if (Test-Path -LiteralPath $themePath) {
+            $themeText = Get-Content -LiteralPath $themePath -Raw
+            if ($themeText -match 'AccentSolid') {
+              Write-Output "Transiently shimming ColorToken::AccentSolid -> AccentFill in crates/ui-egui/src/theme.rs"
+              $themeText = $themeText -replace '\bAccentSolid\b', 'AccentFill'
+              Set-Content -LiteralPath $themePath -Value $themeText -Encoding UTF8 -NoNewline
+            }
+          }
+          foreach ($rel in @('crates\ui-egui\src\panels\masking.rs', 'crates\ui-egui\src\widgets\slider.rs')) {
+            $p = Join-Path (Get-Location) $rel
+            if (Test-Path -LiteralPath $p) {
+              $text = Get-Content -LiteralPath $p -Raw
+              if ($text -match '\.fill\(false\)') {
+                Write-Output "Transiently shimming SliderField::fill(false) -> SliderFill::None in $rel"
+                $text = $text -replace '\.fill\(false\)', '.fill(craft::ui::value_drag::SliderFill::None)'
+                Set-Content -LiteralPath $p -Value $text -Encoding UTF8 -NoNewline
+              }
+            }
+          }
+
+          # Resolve dependencies, update Cargo.lock for `package.ps1 --locked`, and verify the exact craft-libs SHA.
+          $metaPath = Join-Path $env:RUNNER_TEMP 'lightcraft-metadata.json'
+          cargo metadata --format-version 1 > $metaPath
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed after applying transient craft-libs patch" }
+          $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+          foreach ($pkgName in @('craft-window', 'craft-win32', 'craft')) {
+            $matched = @($meta.packages | Where-Object { $_.name -eq $pkgName })
+            if ($matched.Count -eq 0) {
+              throw "Expected package '$pkgName' in resolved Cargo dependency graph"
+            }
+            foreach ($pkg in $matched) {
+              Write-Output "Resolved package $($pkg.name) $($pkg.version): $($pkg.source)"
+              if ($pkg.source -notlike "*https://github.com/$repo*#$craftLibsSha") {
+                throw "Package '$pkgName' resolved to '$($pkg.source)', expected '*https://github.com/$repo*#$craftLibsSha'"
+              }
+            }
+          }
+          Write-Output "Verified Cargo resolved craft, craft-window, and craft-win32 to ${repo}@${craftLibsSha}"
 
       - name: Install WiX
         uses: storytold/craft-common-actions/actions/install-wix@main
