@@ -196,18 +196,33 @@ jobs:
           $metaPath = Join-Path $env:RUNNER_TEMP 'lightcraft-metadata.json'
           cargo metadata --format-version 1 > $metaPath
           if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed after applying transient craft-libs patch" }
-          $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
-          foreach ($pkgName in @('craft-window', 'craft-win32', 'craft')) {
-            $matched = @($meta.packages | Where-Object { $_.name -eq $pkgName })
-            if ($matched.Count -eq 0) {
-              throw "Expected package '$pkgName' in resolved Cargo dependency graph"
-            }
-            foreach ($pkg in $matched) {
-              Write-Output "Resolved package $($pkg.name) $($pkg.version): $($pkg.source)"
-              if ($pkg.source -notlike "*https://github.com/$repo*#$craftLibsSha") {
-                throw "Package '$pkgName' resolved to '$($pkg.source)', expected '*https://github.com/$repo*#$craftLibsSha'"
+          $doc = [System.Text.Json.JsonDocument]::Parse((Get-Content -LiteralPath $metaPath -Raw))
+          try {
+            $found = @{}
+            foreach ($pkg in $doc.RootElement.GetProperty('packages').EnumerateArray()) {
+              $name = $pkg.GetProperty('name').GetString()
+              if ($name -in @('craft-window', 'craft-win32', 'craft')) {
+                $ver = $pkg.GetProperty('version').GetString()
+                $srcProp = $null
+                $src = if ($pkg.TryGetProperty('source', [ref]$srcProp) -and $srcProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                  $srcProp.GetString()
+                } else {
+                  ''
+                }
+                Write-Output "Resolved package $name ${ver}: $src"
+                if ($src -notlike "*https://github.com/$repo*#$craftLibsSha") {
+                  throw "Package '$name' resolved to '$src', expected '*https://github.com/$repo*#$craftLibsSha'"
+                }
+                $found[$name] = $src
               }
             }
+            foreach ($pkgName in @('craft-window', 'craft-win32', 'craft')) {
+              if (-not $found.ContainsKey($pkgName)) {
+                throw "Expected package '$pkgName' in resolved Cargo dependency graph"
+              }
+            }
+          } finally {
+            $doc.Dispose()
           }
           Write-Output "Verified Cargo resolved craft, craft-window, and craft-win32 to ${repo}@${craftLibsSha}"
 
