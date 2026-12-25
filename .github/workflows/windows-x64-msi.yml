@@ -160,6 +160,30 @@ jobs:
             }
           }
 
+          # Forward craft-libs vendored [patch.crates-io] overrides (e.g., linesweeper) into lightcraft/Cargo.toml.
+          $vendorPatchLines = New-Object System.Collections.Generic.List[string]
+          $inPatchCratesIo = $false
+          foreach ($line in ($craftLibsToml -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[') {
+              $inPatchCratesIo = ($trimmed -eq '[patch.crates-io]')
+              continue
+            }
+            if ($inPatchCratesIo -and $trimmed -match '^([A-Za-z0-9_-]+)\s*=\s*\{\s*path\s*=\s*"(vendor/[^"]+)"\s*\}$') {
+              $vName = $Matches[1]
+              $vRel = $Matches[2]
+              if ($cargoToml -notmatch "(?m)^\s*$([regex]::Escape($vName))\s*=") {
+                $vAbs = (Join-Path $craftLibsDir $vRel) -replace '\\', '/'
+                $vendorPatchLines.Add("$vName = { path = `"$vAbs`" }")
+              }
+            }
+          }
+          if ($vendorPatchLines.Count -gt 0) {
+            Write-Output "Forwarding $($vendorPatchLines.Count) vendored [patch.crates-io] overrides from craft-libs"
+            $vendorBlock = ($vendorPatchLines -join "`n") + "`n"
+            $cargoToml = [regex]::Replace($cargoToml, '(?m)^\[patch\.crates-io\]\r?\n', "[patch.crates-io]`n$vendorBlock", 1)
+          }
+
           $patchLines = New-Object System.Collections.Generic.List[string]
           $patchLines.Add('')
           $patchLines.Add('# Transient CI override injected by windows-x64-msi.yml (never committed).')
