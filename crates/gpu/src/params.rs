@@ -4,7 +4,7 @@
 use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
-use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, srgb_lut};
+use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, ROLLOFF_KNEE, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
 
 use crate::MAX_MASK_POINTS;
@@ -40,6 +40,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
     ("RGB_TONE", 1),
+    ("ROLLOFF", 1),
     // process V41's Vibrance before the tone map (0 = off)
     ("VSTAGE", 1),
     ("VSTAGE_GAIN", 1),
@@ -51,6 +52,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("STAGE_WHITES", 1),
     ("GAIN", 1),
     ("EXPO_KNEE", 1),
+    ("BLEND_MASK_COLOURS", 1),
+    ("KEEP_SAT", 1),
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
@@ -104,7 +107,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("VIG_STYLE", 1),
     // darken only up to SDR white, keeping the excess (`Vig::keep_headroom`: an HDR render with an SDR-only profile)
     ("VIG_KEEP", 1),
-    // the window's offset in the whole output and the whole output's size (pixels), shared with Dehaze
+    // the vignette's frame (`FinishParams::vig_aff`): render pixel → frame pixel, and the frame's size
+    ("VIG_AFF", 6),
+    ("VIG_SIZE", 2),
+    // Full-output window offset and size for dithering and Dehaze.
     ("VIG_VIEW", 4),
     ("GRAIN", 1),
     // 0 = value noise (processes V1 to V6: GRAIN_AMT, GRAIN_SC, GRAIN_ROUGH), 1 = crystal layers (V7)
@@ -136,6 +142,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_N", 1),
     ("LUT_AMT", 1),
     ("LUT_CLIP", 1),
+    ("LUT_EXTEND", 1),
+    ("LUT_CONTINUE", 1),
+    ("LUT_TRC", 1),
     // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
     ("LUT_KNEE0", 1),
     ("LUT_KNEE", 1),
@@ -158,8 +167,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("GRID_GROUPS", 1),
     ("GRID_DONE", 1),
     // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
-    // operators (0 = none), each one's mode (`light_v3::Mode::code`) and mix weight, and the offset
-    // of their tables in `aux` (LIGHT_N entries each, in order)
+    // operators (0 = none), each one's mode (`light_v3::Mode::code`, or 3: hue preserving,
+    // `LightOps::hue_preserving`) and mix weight, and the offset of their tables in `aux` (LIGHT_N
+    // entries each, in order)
     ("LIGHT_OPS", 1),
     ("LIGHT_MODE", 2),
     ("LIGHT_W", 2),
@@ -398,6 +408,34 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
+/// The LUT profile's fields of the `finish` parameter block (none without a table), its data at `lut_off` in `aux`.
+fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
+    let Some((l, amount)) = fp.lut() else { return };
+    p.b("LUT", true);
+    p.u("LUT_OFF", lut_off as u32);
+    p.u("LUT_N", l.size as u32);
+    p.f("LUT_AMT", *amount);
+    p.b("LUT_CLIP", fp.lut_clips());
+    p.b("LUT_EXTEND", fp.lut_extends());
+    let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+    p.u("LUT_KNEE0", k0 as u32);
+    p.u("LUT_KNEE", k1 as u32);
+    p.fs("LUT_MIN", &l.domain_min);
+    p.fs("LUT_MAX", &l.domain_max);
+    if let Some(c) = fp.lut_clip_space() {
+        p.fs("LUT_INTO", c.into.as_flattened());
+        p.fs("LUT_BACK", c.back.as_flattened());
+    } else if let Some(x) = fp.lut_extend_space() {
+        p.u("LUT_TRC", x.transfer.code());
+        p.fs("LUT_INTO", x.space.into.as_flattened());
+        p.fs("LUT_BACK", x.space.back.as_flattened());
+    } else if let Some(c) = fp.lut_continue_space() {
+        p.b("LUT_CONTINUE", true);
+        p.fs("LUT_INTO", c.space.into.as_flattened());
+        p.fs("LUT_BACK", c.space.back.as_flattened());
+    }
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
 /// mask terms | mask Point Color | mask local-Curve slots and tables | light operator tables | ProRAW tone tables |
 /// LUT profile | haze compensation) for `fp` with `masks`. The crystal
@@ -441,14 +479,14 @@ pub fn finish_block(
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V18's mixer stage: its 9 chroma and 3 lightness keys, then its table
+    // process V22's mixer stage: its 9 chroma and 3 lightness keys, then its table
     let mstage_off = aux.len();
     if let Some(cs) = &fp.mixer_stage {
         aux.extend(cs.chroma.iter().flatten());
         aux.extend_from_slice(&cs.light);
         aux.extend_from_slice(&cs.table[..]);
     }
-    // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    // process V22's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
     if let Some(g) = mgrade {
@@ -500,9 +538,10 @@ pub fn finish_block(
     p.u("LIGHT_OPS", light.len() as u32);
     p.u("LIGHT_OFF", light_off as u32);
     if let Some(i) = index("LIGHT_MODE") {
+        let hue_preserving = fp.light.as_ref().is_some_and(|l| l.hue_preserving);
         for (k, op) in light.iter().enumerate() {
             if let Some(slot) = p.0.get_mut(i + k) {
-                *slot = op.mode.code();
+                *slot = if hue_preserving { 3 } else { op.mode.code() };
             }
         }
     }
@@ -542,6 +581,7 @@ pub fn finish_block(
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
     p.b("RGB_TONE", fp.rgb_tone);
+    p.f("ROLLOFF", if fp.rolloff { ROLLOFF_KNEE } else { 0.0 });
     if let Some(v) = &fp.vibrance {
         p.f("VSTAGE", v.amount);
         p.f("VSTAGE_GAIN", v.gain);
@@ -555,6 +595,8 @@ pub fn finish_block(
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
     p.f("EXPO_KNEE", fp.expo_knee);
+    p.b("BLEND_MASK_COLOURS", fp.blend_mask_colours);
+    p.b("KEEP_SAT", fp.keep_saturation);
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);
@@ -608,6 +650,8 @@ pub fn finish_block(
         p.f("VIG_POWER", v.power);
         p.f("VIG_HL", v.highlights);
         p.b("VIG_KEEP", v.keep_headroom);
+        p.fs("VIG_AFF", &fp.vig_aff);
+        p.fs("VIG_SIZE", &fp.vig_size);
         p.u(
             "VIG_STYLE",
             match v.style {
@@ -629,22 +673,7 @@ pub fn finish_block(
     let (trc, gamma) = fp.out_trc.code();
     p.u("OUT_TRC", trc);
     p.f("OUT_GAMMA", gamma);
-    if let Some((l, amount)) = fp.lut() {
-        p.b("LUT", true);
-        p.u("LUT_OFF", lut_off as u32);
-        p.u("LUT_N", l.size as u32);
-        p.f("LUT_AMT", *amount);
-        p.b("LUT_CLIP", fp.lut_clips());
-        let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
-        p.u("LUT_KNEE0", k0 as u32);
-        p.u("LUT_KNEE", k1 as u32);
-        p.fs("LUT_MIN", &l.domain_min);
-        p.fs("LUT_MAX", &l.domain_max);
-        if let Some(c) = fp.lut_clip_space() {
-            p.fs("LUT_INTO", c.into.as_flattened());
-            p.fs("LUT_BACK", c.back.as_flattened());
-        }
-    }
+    lut_fields(&mut p, fp, lut_off);
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {
         p.b("PROOF", true);
         p.fs("PROOF_M", pp.to_proof.as_flattened());

@@ -1444,6 +1444,10 @@ fn photo_fields_reach_their_tokens() {
     assert_eq!(expand("{camera} {title}", &p, 1), "Model X-2 Sunset- beach.NEF");
     assert_eq!(expand("{rating}star-{iso}-{lens}-{creator}", &p, 1), "4star-400-24-70mm F2.8-A. Person.NEF");
     assert_eq!(expand_folder("{date:%Y}/{camera}", &p, 1), vec!["2026", "Model X-2"]);
+    // the camera as Info names it, not the file's company name with the maker said twice
+    (p.meta.make, p.meta.camera) = ("NIKON CORPORATION".into(), "NIKON CORPORATION NIKON Z 8".into());
+    assert_eq!(expand("{camera}_{num}", &p, 1), "Nikon Z 8_0815.NEF");
+    assert_eq!(expand_folder("{camera}", &p, 1), vec!["Nikon Z 8"]);
     // no capture time: the import time; a demo photo has no folder
     p.captured = None;
     p.source = Source::Demo { scene: 0 };
@@ -1948,6 +1952,32 @@ fn a_photo_without_a_packet_waits_for_the_photo_leaving_its_stem() {
     s.apply_rename_with(&RealFs, &[plan(1, "x.jpg", "1.jpg"), plan(2, "1.dng", "2.dng")]).unwrap();
     assert_eq!(std::fs::read(root.join("2.xmp")).unwrap(), b"R edits");
     assert!(!root.join("1.xmp").exists());
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_departing_full_name_packet_does_not_add_an_unused_stem_dependency() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "unused-stem-alias",
+        &[
+            ("a.dng", "RAW", Some(Raw)),
+            ("b.jpg", "JPEG", Some(Image)),
+            ("a.dng.xmp", "RAW edits", None),
+            ("b.jpg.xmp", "JPEG edits", None),
+            ("b.xmp", "JPEG stem edits", None),
+        ],
+    );
+    s.xmp.naming = SidecarNaming::Full;
+    let before = files_under(&root);
+    let path = |name: &str| Some(root.join(name).to_string_lossy().into_owned());
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: path(from), to_path: path(to) };
+    s.apply_rename_with(&RealFs, &[plan(1, "a.dng", "b.jpg.dng"), plan(2, "b.jpg", "a.dng.jpg")]).unwrap();
+    assert_eq!(std::fs::read(root.join("b.jpg.dng.xmp")).unwrap(), b"RAW edits");
+    assert_eq!(std::fs::read(root.join("a.dng.jpg.xmp")).unwrap(), b"JPEG edits");
+    assert_eq!(std::fs::read(root.join("a.dng.xmp")).unwrap(), b"JPEG stem edits");
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert_eq!(files_under(&root), before);
     std::fs::remove_dir_all(root).unwrap();
